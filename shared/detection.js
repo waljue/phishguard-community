@@ -1,4 +1,4 @@
-// AitM Block – Shared Detection Engine
+// PhishGuard – Shared Detection Engine
 // Detects pages that mimic Microsoft 365 / Azure login.
 // All functions are prefixed "aitm_" to avoid collisions with page globals.
 
@@ -24,6 +24,12 @@ const MSFT_LEGIT_DOMAINS = [
     "sts.windows.net",
     "aadcdn.msftauth.net",
     "aadcdn.msauth.net",
+    // Entra External ID (customer sign-in). <tenant>.ciamlogin.com serves the same
+    // Microsoft sign-in code as login.microsoftonline.com and would otherwise be
+    // reported on every sign-in.
+    "ciamlogin.com",
+    // Deliberately absent: b2clogin.com. Azure AD B2C tenants can serve their own
+    // page HTML there, so a page on that domain is not necessarily Microsoft's.
 ];
 
 // Signal weights — sum must exceed DETECT_THRESHOLD to trigger warning.
@@ -44,13 +50,68 @@ const DETECT_WEIGHTS = {
 
 const DETECT_THRESHOLD = 7;
 
-// Returns true if hostname is a known-legitimate Microsoft domain.
-function aitm_isLegitDomain(hostname) {
-    const h = hostname.toLowerCase();
-    return MSFT_LEGIT_DOMAINS.some(d => h === d || h.endsWith("." + d));
+// Signals that only Microsoft's own login code produces. A page is reported only
+// if at least one of them fired. The remaining signals (logo, form, title, button,
+// generic OAuth inputs) also appear on any third-party login page that offers
+// "Sign in with Microsoft" and must never trigger the warning on their own.
+const DETECT_STRONG_SIGNALS = ["jsGlobals", "tenantBranding", "pageId", "msCdn", "domIds"];
+
+// Lower case, without the trailing dot of a fully qualified name
+// ("login.microsoftonline.com." is the same host).
+function aitm_normalizeHost(hostname) {
+    return String(hostname || "").trim().toLowerCase().replace(/\.$/, "");
 }
 
-// Main entry point. Returns { score, breakdown, threshold }.
+// Host this document belongs to. A frame without a URL of its own (about:blank,
+// srcdoc, blob:) has an empty location.hostname but inherits the origin of the
+// document that created it; that origin decides whom the frame belongs to.
+// Returns "" if there is none (sandboxed frame, data: URL).
+function aitm_effectiveHost() {
+    let host = window.location.hostname;
+    if (!host) {
+        try { host = new URL(window.origin).hostname; } catch { host = ""; }
+    }
+    return aitm_normalizeHost(host);
+}
+
+// True if `hostname` is one of the listed domains or a subdomain of one.
+// Entries may be plain domains, "*.example.com", ".example.com" or full URLs.
+function aitm_hostInList(hostname, list) {
+    const h = aitm_normalizeHost(hostname);
+    if (!h) return false;
+    return (list || []).some(entry => {
+        let d = String(entry || "").trim().toLowerCase();
+        if (d.startsWith("http://") || d.startsWith("https://")) {
+            try { d = new URL(d).hostname; } catch { return false; }
+        }
+        d = aitm_normalizeHost(d.replace(/^\*\./, "").replace(/^\./, ""));
+        return d !== "" && (h === d || h.endsWith("." + d));
+    });
+}
+
+// Returns true if hostname is a known-legitimate Microsoft domain.
+function aitm_isLegitDomain(hostname) {
+    return aitm_hostInList(hostname, MSFT_LEGIT_DOMAINS);
+}
+
+// Returns true if hostname is a Microsoft sign-in host (login.microsoftonline.com,
+// login.live.com, login.microsoft.com, login.windows.net and the sovereign-cloud
+// variants). Narrower than aitm_isLegitDomain, which also covers content sites
+// such as forms.office.com: only these hosts get the "verified login" badge.
+function aitm_isLoginHost(hostname) {
+    const h = aitm_normalizeHost(hostname);
+    return h.startsWith("login.") && aitm_isLegitDomain(h);
+}
+
+// For content scripts running inside a frame: true if the frame is too small to
+// hold a sign-in form (tracking pixels, hidden helper frames). Such a frame gets
+// no warning; it is checked again when it changes or is resized.
+function aitm_frameTooSmall() {
+    return window.innerWidth < 200 || window.innerHeight < 120;
+}
+
+// Main entry point. Returns { score, breakdown, threshold, hasStrong, detected }.
+// detected = score reached the threshold AND at least one strong signal fired.
 function aitm_getScore() {
     const breakdown = {};
     let score = 0;
@@ -68,35 +129,95 @@ function aitm_getScore() {
     add("pageId",            aitm_checkPageId());
     add("msCdn",             aitm_checkMsCdn());
     add("domIds",            aitm_checkDomIds());
-    add("bodyClass",         aitm_checkBodyClass());
-    add("msButtonColor",     aitm_checkButtonColor());
-    add("logoHint",          aitm_checkLogoHints());
-    add("oauthHiddenInputs", aitm_checkOauthHiddenInputs());
-    add("formStructure",     aitm_checkFormStructure());
-    add("titleMatch",        aitm_checkTitleMatch());
-    add("buttonText",        aitm_checkButtonText());
 
-    return { score, breakdown, threshold: DETECT_THRESHOLD };
+    const hasStrong = DETECT_STRONG_SIGNALS.some(k => breakdown[k] > 0);
+
+    // Without a strong signal the page cannot be reported, so the weak checks
+    // (one of them reads the computed style of every button) are skipped.
+    if (hasStrong) {
+        add("bodyClass",         aitm_checkBodyClass());
+        add("msButtonColor",     aitm_checkButtonColor());
+        add("logoHint",          aitm_checkLogoHints());
+        add("oauthHiddenInputs", aitm_checkOauthHiddenInputs());
+        add("formStructure",     aitm_checkFormStructure());
+        add("titleMatch",        aitm_checkTitleMatch());
+        add("buttonText",        aitm_checkButtonText());
+    }
+
+    return {
+        score, breakdown, threshold: DETECT_THRESHOLD,
+        hasStrong, detected: hasStrong && score >= DETECT_THRESHOLD,
+    };
+}
+
+// Scans the page now and again whenever its DOM changes, until `onResult` returns
+// true (page reported, stop) or the returned stop() function is called.
+// Replaces the former background-triggered scan with fixed delays: a sign-in form
+// rendered late (after a captcha, a click, a delay) is still seen.
+//
+// Scans are throttled: at most one every 500 ms, after the first ten at most one
+// every 3 s. Hidden tabs are not scanned until they become visible.
+function aitm_watchPage(onResult) {
+    let stopped = false;
+    let scans = 0;
+    let lastScan = 0;
+    let timer = null;
+
+    const stop = () => {
+        stopped = true;
+        clearTimeout(timer);
+        observer.disconnect();
+        document.removeEventListener("visibilitychange", schedule);
+        window.removeEventListener("load", schedule);
+        window.removeEventListener("resize", schedule);
+    };
+
+    const scan = () => {
+        timer = null;
+        if (stopped || document.hidden) return;
+        scans++;
+        lastScan = Date.now();
+        let done = false;
+        try { done = onResult(aitm_getScore()) === true; } catch (e) { console.warn("[PhishGuard] scan failed", e); }
+        if (done) stop();
+    };
+
+    function schedule() {
+        if (stopped || timer !== null || document.hidden) return;
+        const gap = scans < 10 ? 500 : 3000;
+        timer = setTimeout(scan, Math.max(0, lastScan + gap - Date.now()));
+    }
+
+    // Observed from the document node, not from <html>: document.open()/write()
+    // replaces the <html> element, and a frame filled that way must stay watched.
+    const observer = new MutationObserver(schedule);
+    observer.observe(document, { childList: true, subtree: true });
+    document.addEventListener("visibilitychange", schedule);
+    window.addEventListener("load", schedule); // stylesheets are in: button colour is final
+    window.addEventListener("resize", schedule);
+
+    scan();
+    return stop;
 }
 
 // --- Individual signal checks ---
 
+// A content script runs in its own JavaScript world and cannot see the page's
+// variables ($Config, ServerData). What it can read is the text of the inline
+// <script> elements that define them, so both runtime checks work on that text.
 function aitm_checkJsGlobals() {
-    if (window.$Config || window.ServerData || window.Config?.serverData) {
-        return DETECT_WEIGHTS.jsGlobals;
-    }
-    // Inline script text: require ≥3 distinct MS-specific markers to score.
+    // Require ≥3 distinct MS-specific markers to score.
     const markers = [
         "$Config", "ServerData", "hpgact", "hpgid", "sFT", "sCtx",
         "ConvergedSignIn", "apiCanary", "boilerplateVersion", "fShowPersistentCookiesWarning",
     ];
-    let hits = 0;
+    const found = new Set();
     for (const script of document.querySelectorAll("script:not([src])")) {
         const text = script.textContent || "";
         for (const m of markers) {
-            if (text.includes(m)) hits++;
+            if (!found.has(m) && text.includes(m)) found.add(m);
         }
-        if (hits >= 3) return DETECT_WEIGHTS.jsGlobals;
+        if (found.size >= 3) return DETECT_WEIGHTS.jsGlobals;
     }
     return 0;
 }
@@ -107,21 +228,7 @@ function aitm_checkJsGlobals() {
 // This data is Microsoft-internal and should NEVER appear on a legitimate non-MS domain.
 // An AitM proxy copies it verbatim → strong evidence the page is a proxied MS login.
 function aitm_checkTenantBranding() {
-    // Method 1: live $Config object
-    try {
-        const tb = window.$Config?.aTenantBranding;
-        if (Array.isArray(tb) && tb.length > 0) {
-            const first = tb[0];
-            if (first && (first.TenantId || first.BannerLogo || first.UserIllustrationUrl)) {
-                return true;
-            }
-        }
-        // ServerData variant
-        if (window.ServerData?.oTenantBranding?.TenantId) return true;
-        if (window.ServerData?.aTenantBranding?.[0]?.TenantId) return true;
-    } catch { /* page globals may be access-restricted */ }
-
-    // Method 2: inline script text — require ≥2 tenant-branding-specific keys co-present
+    // Inline script text — require ≥2 tenant-branding-specific keys co-present
     const tbMarkers = [
         '"aTenantBranding"', '"oTenantBranding"',
         '"TenantId"', '"BannerLogo"', '"UserIllustrationUrl"',
@@ -138,7 +245,8 @@ function aitm_checkTenantBranding() {
 function aitm_checkPageId() {
     const meta = document.querySelector('meta[name="PageID"]');
     const content = (meta?.getAttribute("content") || "").toLowerCase();
-    return content.includes("convergedsignin") || content.includes("kmsi");
+    return content.includes("convergedsignin") || content.includes("kmsi") ||
+        content.includes("convergedremoteconnect"); // device code entry page
 }
 
 function aitm_checkMsCdn() {
@@ -178,14 +286,18 @@ function aitm_checkDomIds() {
 }
 
 function aitm_checkBodyClass() {
-    const bodyClass = (document.body?.className || "").toLowerCase();
-    const htmlClass = (document.documentElement?.className || "").toLowerCase();
-    const combined = bodyClass + " " + htmlClass;
-    const msClasses = ["win10", "win7", "win11", " win ", "mac ", " mac", "aad-", "msa-"];
-    if (msClasses.some(c => combined.includes(c))) return true;
-    // data-bind on body is a strong Knockout.js / MS marker
+    // Whole class names only: a substring match would also hit "machine" or "window".
+    const tokens = [
+        ...(document.body?.classList || []),
+        ...(document.documentElement?.classList || []),
+    ].map(c => c.toLowerCase());
+    const msClasses = ["win10", "win7", "win11", "win", "mac"];
+    if (tokens.some(c => msClasses.includes(c) || c.startsWith("aad-") || c.startsWith("msa-"))) return true;
+    // data-bind on body is a strong Knockout.js / MS marker. The current pages use
+    // data-bind="defineGlobals: ServerData, bodyCssClass".
     const dataBind = (document.body?.getAttribute("data-bind") || "").toLowerCase();
-    return dataBind.includes("loginfmt") || dataBind.includes("i0116") || dataBind.includes("i0118");
+    return dataBind.includes("loginfmt") || dataBind.includes("i0116") || dataBind.includes("i0118") ||
+        (dataBind.includes("defineglobals") && dataBind.includes("serverdata"));
 }
 
 function aitm_checkButtonColor() {
@@ -236,11 +348,12 @@ function aitm_checkOauthHiddenInputs() {
         "redirect_uri", "scope", "nonce", "state", "session_state",
         "id_token", "code", "sftag", "correlationid", "flowtoken",
     ];
+    // Exact names only: a substring match would also hit "postcode" or "estate".
     let hits = 0;
     for (const input of document.querySelectorAll('input[type="hidden"]')) {
         const name = (input.getAttribute("name") || "").toLowerCase();
         const id   = (input.id || "").toLowerCase();
-        if (oauthNames.some(n => name.includes(n) || id.includes(n))) hits++;
+        if (oauthNames.includes(name) || oauthNames.includes(id)) hits++;
     }
     return hits >= 2;
 }

@@ -187,6 +187,23 @@
           <span class="slider"></span>
         </label>
       </label>
+      <label class="toggle-row" style="margin-top:18px">
+        <div class="toggle-text">
+          <span class="toggle-label">Warn before device code sign-in</span>
+          <span class="toggle-hint">Shows a warning on Microsoft's genuine device code page (microsoft.com/devicelogin). Entering a code there signs in another device with your account, which attackers abuse for device code phishing. Turn off only if you use device code sign-in regularly.</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="deviceCodeWarning" checked />
+          <span class="slider"></span>
+        </label>
+      </label>
+    </section>
+
+    <section class="card">
+      <div class="card-title">Exceptions</div>
+      <span class="toggle-label">Domains that never show the phishing warning</span>
+      <span class="toggle-hint" style="display:block;margin:4px 0 10px">One domain per line, subdomains included. For sign-in pages of your own organisation that PhishGuard reports by mistake, for example a company portal that reuses Microsoft's sign-in code. Add a domain only if you are sure it belongs to your organisation.</span>
+      <textarea id="whitelist" rows="4" spellcheck="false" placeholder="sso.example.com" style="width:100%;box-sizing:border-box;background:#0A0A0F;color:#F0F0F0;border:1px solid #2a2a3e;padding:8px 10px;font-family:'JetBrains Mono','Courier New',monospace;font-size:12px;resize:vertical"></textarea>
     </section>
 
     <div class="actions">

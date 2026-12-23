@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// AitM Block – Build Script
+// PhishGuard – Build Script
 // Generates 4 dist variants: community-chrome, community-firefox, pro-chrome, pro-firefox
 //
 // Usage:
@@ -17,6 +17,10 @@ const SHARED  = path.join(ROOT, "shared");
 const ASSETS  = path.join(ROOT, "assets");
 
 const EDITIONS = ["community", "pro"];
+
+const PACKAGE_ICONS    = ["icon16.png", "icon48.png", "icon128.png"];
+const OVERLAY_LOGO     = "icon48.png";
+const LOGO_PLACEHOLDER = "__PHISHGUARD_LOGO_DATA_URL__";
 const BROWSERS = ["chrome", "firefox"];
 
 const filter = process.argv.slice(2);
@@ -55,14 +59,13 @@ function buildVariant(edition, browser) {
     fs.rmSync(outDir, { recursive: true, force: true });
     fs.mkdirSync(outDir, { recursive: true });
 
-    // 1. Shared detection engine
-    cp(path.join(SHARED, "detection.js"), path.join(outDir, "detection.js"));
+    // 1. Shared scripts (detection engine, device code warning)
+    cpDir(SHARED, outDir);
 
     // 2. Edition source files (everything except manifests and README)
-    const skipFiles = new Set(["README.md"]);
     for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
         if (entry.name.startsWith("manifest.")) continue; // handled separately
-        if (skipFiles.has(entry.name)) continue;           // handled separately
+        if (entry.name === "README.md") continue;          // documentation, not part of the package
         const s = path.join(srcDir, entry.name);
         const d = path.join(outDir, entry.name);
         if (entry.isDirectory()) {
@@ -70,15 +73,6 @@ function buildVariant(edition, browser) {
         } else {
             cp(s, d);
         }
-    }
-
-    // 2b. README — community edition gets its own README, pro gets the root README
-    const editionReadme = path.join(srcDir, "README.md");
-    const rootReadme    = path.join(ROOT, "README.md");
-    if (fs.existsSync(editionReadme)) {
-        cp(editionReadme, path.join(outDir, "README.md"));
-    } else if (fs.existsSync(rootReadme)) {
-        cp(rootReadme, path.join(outDir, "README.md"));
     }
 
     // 3. Manifest — pick correct browser variant and rename to manifest.json
@@ -89,13 +83,26 @@ function buildVariant(edition, browser) {
     }
     cp(manifestSrc, path.join(outDir, "manifest.json"));
 
-    // 4. Assets — copy shared assets folder
-    if (fs.existsSync(ASSETS)) {
-        cpDir(ASSETS, path.join(outDir, "assets"));
+    // 4. Assets — only the icons the manifest and the extension pages use.
+    //    Screenshots and other files in assets/ stay out of the package.
+    for (const icon of PACKAGE_ICONS) {
+        cp(path.join(ASSETS, icon), path.join(outDir, "assets", icon));
+    }
+
+    // 4b. Logo for the warning overlay, embedded into the content script as a
+    //     data: URL. The package has no web-accessible resources, so a web page
+    //     cannot probe for an extension file to detect that PhishGuard is installed.
+    const contentPath = path.join(outDir, "content.js");
+    const content = fs.readFileSync(contentPath, "utf8");
+    if (content.includes(LOGO_PLACEHOLDER)) {
+        const logo = fs.readFileSync(path.join(ASSETS, OVERLAY_LOGO)).toString("base64");
+        fs.writeFileSync(contentPath, content.split(LOGO_PLACEHOLDER).join(`data:image/png;base64,${logo}`));
     }
 
     // 5. Validate: check required files exist
-    const required = ["manifest.json", "background.js", "content.js", "detection.js"];
+    // Community has no background script: its content script works on its own.
+    const required = ["manifest.json", "content.js", "detection.js", "ui.js", "device-code.js"];
+    if (edition === "pro") required.push("background.js", "settings.js");
     const missing = required.filter(f => !fs.existsSync(path.join(outDir, f)));
     if (missing.length) {
         console.warn(`  ⚠ Missing files in ${edition}-${browser}: ${missing.join(", ")}`);
@@ -105,7 +112,7 @@ function buildVariant(edition, browser) {
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
-console.log("AitM Block – Build\n");
+console.log("PhishGuard – Build\n");
 
 let built = 0;
 for (const edition of EDITIONS) {

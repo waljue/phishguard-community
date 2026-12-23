@@ -1,57 +1,98 @@
-// AitM Block – Community Edition Content Script
+// PhishGuard – Community Edition Content Script
 // whennotif• CI | "Real threats. Real fixes. No theater."
-// Requires: shared/detection.js loaded first (provides aitm_* functions)
+// Requires: shared/detection.js, shared/ui.js and shared/device-code.js loaded first
+// (provide the aitm_* functions)
 
 const _ext = typeof browser !== "undefined" ? browser : chrome;
 
+const SETTING_DEFAULTS = {
+    trustedBadgeEnabled:      true,
+    deviceCodeWarningEnabled: true,
+    whitelistDomains:         [], // domains the user chose never to be warned on
+};
+
 let _shown = false;
 let _dismissed = false;
-let _settings = { trustedBadgeEnabled: true };
+let _settings = { ...SETTING_DEFAULTS };
 
 function _loadSettings() {
-    if (!_ext.storage?.local) return;
-    _ext.storage.local.get({ trustedBadgeEnabled: true }, s => { _settings = s; });
+    return new Promise(resolve => {
+        if (!_ext.storage?.local) { resolve(); return; }
+        _ext.storage.local.get(SETTING_DEFAULTS, s => {
+            if (s) _settings = s;
+            resolve();
+        });
+    });
 }
-_loadSettings();
+const _settingsReady = _loadSettings();
 if (_ext.storage?.onChanged) {
     _ext.storage.onChanged.addListener((_, area) => { if (area === "local") _loadSettings(); });
 }
 
-_ext.runtime.sendMessage({ action: "content_ready" });
+// Device code flow: genuine Microsoft page, but warn before the user enters a code.
+function _checkDeviceCode() {
+    if (_settings.deviceCodeWarningEnabled === false) return false;
+    return aitm_handleDeviceCodeFlow({ product: "whennotif• PhishGuard" });
+}
 
-_ext.runtime.onMessage.addListener((msg) => {
-    if (msg.action !== "scan_html") return;
-    if (_dismissed) return;
+// The content script scans on its own: once the DOM is parsed and again whenever
+// the page changes (aitm_watchPage). Nothing depends on a background script.
+//
+// Runs in every frame: a sign-in page embedded in an <iframe> on a harmless
+// looking page is scanned like a top-level one, and the warning covers that frame.
+function _start() {
+    const isTop = window.top === window;
+    const host = aitm_effectiveHost();
 
-    const host = window.location.hostname.toLowerCase();
     if (aitm_isLegitDomain(host)) {
-        if (_settings.trustedBadgeEnabled !== false) _showTrustedBadge();
+        // Badge and device code warning only in the top frame of a Microsoft
+        // sign-in host, not on every microsoft.com / office.com / live.com page
+        // and not in the hidden sign-in frames Microsoft 365 apps use.
+        if (!isTop || !aitm_isLoginHost(host)) return;
+        // The device code dialog already states that the page is verified.
+        if (_checkDeviceCode()) return;
+        if (_settings.trustedBadgeEnabled !== false) _whenLoaded(_showTrustedBadge);
         return;
     }
 
-    [0, 800, 2500, 5500, 10000].forEach(delay =>
-        setTimeout(() => {
-            if (_dismissed || _shown) return;
-            if (!aitm_isLegitDomain(window.location.hostname.toLowerCase())) {
-                _runDetection();
-            }
-        }, delay)
-    );
-});
+    if (_isWhitelisted(host)) return;
 
-function _runDetection() {
-    if (_shown) return;
-    const result = aitm_getScore();
-    console.info("[AitM Block] score=%d/%d breakdown=%o",
-        result.score, result.threshold, result.breakdown);
-    if (result.score >= result.threshold) {
+    aitm_watchPage(result => {
+        if (_shown || _dismissed) return true;
+        if (!result.detected) return false;
+        // The exception list may have changed since the page was opened.
+        if (_isWhitelisted(host)) return true;
+        // A frame too small for a sign-in form: keep watching, it may grow.
+        if (!isTop && aitm_frameTooSmall()) return false;
+        console.info("[PhishGuard] score=%d/%d breakdown=%o",
+            result.score, result.threshold, result.breakdown);
         _shown = true;
         _showWarning(result);
-    }
+        return true;
+    });
 }
 
+function _isWhitelisted(host) {
+    return aitm_hostInList(host, _settings.whitelistDomains);
+}
+
+function _whenLoaded(fn) {
+    if (document.readyState === "complete") fn();
+    else window.addEventListener("load", fn, { once: true });
+}
+
+_settingsReady.then(() => {
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", _start, { once: true });
+    } else {
+        _start();
+    }
+});
+
 function _showWarning(result) {
-    document.getElementById("__aitm_overlay__")?.remove();
+    // Protected mount: the page cannot hide, restyle or remove the warning.
+    const mount = aitm_mountOverlay({ protect: true });
+    let unlockInput = () => {};
 
     const confidence = Math.min(Math.round((result.score / 20) * 100), 99);
 
@@ -73,7 +114,6 @@ function _showWarning(result) {
 
     // Overlay
     const overlay = el("div", {
-        id: "__aitm_overlay__",
         style: css({
             position: "fixed", inset: "0", zIndex: "2147483647",
             background: "rgba(10,10,15,0.92)",
@@ -135,7 +175,7 @@ function _showWarning(result) {
             fontSize: "12px", color: "#00B4D8",
             fontWeight: "500", letterSpacing: "0.08em", textTransform: "uppercase",
         }),
-        text: `whennotif• AitM Block  ·  Detection confidence: ${confidence}%`,
+        text: `whennotif• PhishGuard  ·  Detection confidence: ${confidence}%`,
     }));
     modal.appendChild(header);
 
@@ -173,7 +213,7 @@ function _showWarning(result) {
             margin: "0", fontSize: "12px", color: "#9ca3af",
             fontFamily: "'JetBrains Mono','Courier New',monospace",
         }),
-        text: `Suspicious domain: ${window.location.hostname}`,
+        text: `Suspicious domain: ${aitm_effectiveHost() || window.location.href}`,
     }));
     modal.appendChild(body);
 
@@ -183,9 +223,12 @@ function _showWarning(result) {
         borderBottom: "1px solid #1A1A2E",
         fontSize: "12px",
     });
-    const summary = el("div", {
+    // A real <summary>: any other element is hidden while <details> is closed and
+    // the browser shows its default "Details" label instead.
+    const summary = el("summary", {
         style: css({
             padding: "10px 24px",
+            listStyle: "none",
             cursor: "pointer",
             color: "#6b7280",
             fontWeight: "500",
@@ -215,10 +258,6 @@ function _showWarning(result) {
         detailBody.appendChild(row);
     }
     details.appendChild(detailBody);
-    // make summary toggle open/close
-    summary.addEventListener("click", () => {
-        if (details.open) { details.removeAttribute("open"); } else { details.setAttribute("open", ""); }
-    });
     modal.appendChild(details);
 
     // Footer
@@ -282,7 +321,8 @@ function _showWarning(result) {
 
     dismissBtn.onclick = () => {
         _dismissed = true;
-        overlay.remove();
+        unlockInput();
+        mount.remove();
     };
 
     right.appendChild(timer);
@@ -290,8 +330,15 @@ function _showWarning(result) {
     footer.appendChild(right);
     modal.appendChild(footer);
 
+    modal.setAttribute("role", "alertdialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.tabIndex = -1;
+    modal.style.outline = "none";
+
     overlay.appendChild(modal);
-    document.body.appendChild(overlay);
+    mount.root.appendChild(overlay);
+    // Nothing can be typed into the fields behind the warning.
+    unlockInput = aitm_lockPageInput(mount.host, modal);
 }
 
 // --- Trusted badge ---
@@ -319,7 +366,7 @@ function _showTrustedBadge() {
         `<span style="font-size:14px">✓</span>` +
         `<div>` +
         `<div style="font-size:12px;font-weight:700">Verified Microsoft Login</div>` +
-        `<div style="font-size:11px;font-weight:400;color:rgba(0,180,216,0.7)">${window.location.hostname}</div>` +
+        `<div style="font-size:11px;font-weight:400;color:rgba(0,180,216,0.7)">${aitm_effectiveHost()}</div>` +
         `</div>`;
     document.body.appendChild(badge);
     setTimeout(() => {
